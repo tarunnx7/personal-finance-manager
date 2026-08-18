@@ -10,6 +10,9 @@ import {
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
+  PieChart,
+  Pie,
+  Cell,
 } from "recharts";
 import "./App.css";
 
@@ -119,6 +122,8 @@ function App() {
   const [toast, setToast] = useState(null);
 
   const [showTransactionForm, setShowTransactionForm] = useState(false);
+  const [showCsvImport, setShowCsvImport] = useState(false);
+  const [csvFile, setCsvFile] = useState(null);
   const [editingTransaction, setEditingTransaction] = useState(null);
 
   const [showBudgetForm, setShowBudgetForm] = useState(false);
@@ -170,7 +175,7 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  async function loadAll() {
+  async function loadAll(skipRecurringGeneration = false) {
     setLoading(true);
 
     const results = await Promise.allSettled([
@@ -192,8 +197,43 @@ function App() {
       setBudgets(normalizeArray(results[2].value.data));
     }
 
+    let recurringItems = [];
     if (results[3].status === "fulfilled") {
-      setRecurring(normalizeArray(results[3].value.data));
+      recurringItems = normalizeArray(results[3].value.data);
+      setRecurring(recurringItems);
+    }
+
+    // Automatically materialize every recurring occurrence that is due.
+    // The backend advances next_date after each generated occurrence, so
+    // overdue recurring items are caught up one occurrence at a time.
+    if (!skipRecurringGeneration && recurringItems.length > 0) {
+      const today = new Date();
+      today.setHours(23, 59, 59, 999);
+      let generatedAny = false;
+
+      for (const item of recurringItems) {
+        let nextDate = String(item.next_date || "").slice(0, 10);
+        let guard = 0;
+
+        while (nextDate) {
+          const due = new Date(`${nextDate}T00:00:00`);
+          if (Number.isNaN(due.getTime()) || due > today || guard >= 120) break;
+
+          try {
+            const response = await axios.post(`${API}/recurring/${item.id}/generate`);
+            nextDate = String(response.data?.next_date || "").slice(0, 10);
+            generatedAny = true;
+            guard += 1;
+          } catch {
+            break;
+          }
+        }
+      }
+
+      if (generatedAny) {
+        await loadAll(true);
+        return;
+      }
     }
 
     setLoading(false);
@@ -259,6 +299,32 @@ function App() {
       type,
       category: categories[0],
     });
+  }
+
+  async function importCsv() {
+    if (!csvFile) {
+      showToast("Please choose a CSV file first.", "error");
+      return;
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append("file", csvFile);
+
+      await axios.post(`${API}/transactions/import-csv`, formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+
+      showToast("CSV transactions imported successfully.");
+      setCsvFile(null);
+      setShowCsvImport(false);
+      await loadAll();
+    } catch (error) {
+      showToast(
+        error.response?.data?.detail || "Could not import CSV file.",
+        "error"
+      );
+    }
   }
 
   async function saveTransaction(e) {
@@ -629,6 +695,10 @@ function App() {
             }}
             onEdit={startEditTransaction}
             onDelete={deleteTransaction}
+            onImport={() => {
+              setCsvFile(null);
+              setShowCsvImport(true);
+            }}
           />
         );
 
@@ -664,8 +734,8 @@ function App() {
       case "reports":
         return (
           <ReportsPage
-            dashboard={dashboard}
             transactions={transactions}
+            budgets={budgets}
             financialYear={financialYear}
             setFinancialYear={setFinancialYear}
             financialYears={financialYears}
@@ -890,6 +960,32 @@ function App() {
               }
             />
           </form>
+        </Modal>
+      )}
+
+      {showCsvImport && (
+        <Modal
+          title="Import transactions"
+          subtitle="Upload a CSV file to add transactions in bulk."
+          onClose={() => {
+            setShowCsvImport(false);
+            setCsvFile(null);
+          }}
+        >
+          <div className="form">
+            <Field label="CSV file">
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => setCsvFile(e.target.files?.[0] || null)}
+              />
+            </Field>
+            <p className="muted csv-help">Choose the CSV exported from your transaction system. The backend import endpoint will validate and create the records.</p>
+          </div>
+          <div className="modal-actions csv-modal-actions">
+            <button type="button" className="secondary-button" onClick={() => { setShowCsvImport(false); setCsvFile(null); }}>Cancel</button>
+            <button type="button" className="primary-button" onClick={importCsv}>Import CSV</button>
+          </div>
         </Modal>
       )}
 
@@ -1282,23 +1378,50 @@ function DashboardPage({
       </section>
 
       <div className="dashboard-grid">
-        <section className="card chart-card">
-          <CardHeader title="Spending by category" subtitle={`${getFinancialYearLabel(financialYear)} · Where your money goes`} />
-          {spendingCategories.length === 0 ? <EmptyState text="No spending data available for this financial year." /> : (
-            <div className="category-chart">
-              {spendingCategories.map((item, index) => {
-                const amount = Number(item.amount || 0);
-                const max = Math.max(...spendingCategories.map((x) => Number(x.amount || 0)), 1);
-                return (
-                  <div className="bar-row" key={`${item.category}-${index}`}>
-                    <div className="bar-info"><span>{item.category}</span><strong>{money(amount)}</strong></div>
-                    <div className="bar-track"><div className="bar-fill" style={{ width: `${Math.max((amount / max) * 100, 4)}%` }} /></div>
+        <section className="card dashboard-spending-card">
+          <CardHeader title="Spending by category" subtitle={`${getFinancialYearLabel(financialYear)} · Share of total expenses`} />
+          {spendingCategories.length === 0 ? (
+            <EmptyState text="No spending data available for this financial year." />
+          ) : (
+            <div className="dashboard-donut-layout">
+              <div className="dashboard-donut">
+                <ResponsiveContainer width="100%" height={250}>
+                  <PieChart>
+                    <Pie
+                      data={spendingCategories}
+                      dataKey="amount"
+                      nameKey="category"
+                      innerRadius={70}
+                      outerRadius={105}
+                      paddingAngle={2}
+                      stroke="none"
+                    >
+                      {spendingCategories.map((item, index) => (
+                        <Cell key={item.category} fill={["#6257d9", "#20a36a", "#e15b60", "#3976c7", "#d98b36", "#8b5fbf", "#4b8f8c", "#c65d8a", "#7b8494"][index % 9]} />
+                      ))}
+                    </Pie>
+                    <Tooltip formatter={(value) => money(value)} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="dashboard-donut-center">
+                  <strong>{money(totalCategorySpend)}</strong>
+                  <span>Total expenses</span>
+                </div>
+              </div>
+
+              <div className="dashboard-category-legend">
+                {spendingCategories.slice(0, 7).map((item, index) => (
+                  <div className="dashboard-category-item" key={item.category}>
+                    <div>
+                      <i style={{ background: ["#6257d9", "#20a36a", "#e15b60", "#3976c7", "#d98b36", "#8b5fbf", "#4b8f8c", "#c65d8a", "#7b8494"][index % 9] }} />
+                      <span>{item.category}</span>
+                    </div>
+                    <strong>{money(item.amount)}</strong>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
           )}
-          <div className="chart-footer"><span>Total spending</span><strong>{money(totalCategorySpend)}</strong></div>
         </section>
 
         <section className="card">
@@ -1335,10 +1458,21 @@ function TransactionsPage({
   onAdd,
   onEdit,
   onDelete,
+  onImport,
 }) {
   return (
     <div className="page">
-      <PageHeading eyebrow="MONEY MOVEMENT" title="Transactions" subtitle="Manage every income and expense in one place." action={<button className="primary-button" onClick={onAdd}>+ Add transaction</button>} />
+      <PageHeading
+        eyebrow="MONEY MOVEMENT"
+        title="Transactions"
+        subtitle="Manage every income and expense in one place."
+        action={
+          <div className="page-actions">
+            <button className="secondary-button" type="button" onClick={onImport}>Import CSV</button>
+            <button className="primary-button" type="button" onClick={onAdd}>+ Add transaction</button>
+          </div>
+        }
+      />
 
       <section className="card">
         <div className="transaction-filter-bar">
@@ -1599,69 +1733,160 @@ function RecurringPage({
   );
 }
 
-function ReportsPage({ dashboard, transactions, financialYear, setFinancialYear, financialYears }) {
-  const safeTransactions = Array.isArray(transactions) ? transactions : [];
-  const safeFinancialYears = Array.isArray(financialYears) ? financialYears : [financialYear];
-
-  const fyTransactions = safeTransactions.filter((transaction) =>
-    transaction?.date &&
-    isDateInFinancialYear(transaction.date, financialYear)
+function ReportsPage({ transactions, budgets, financialYear, setFinancialYear, financialYears }) {
+  const fyTransactions = (Array.isArray(transactions) ? transactions : []).filter((transaction) =>
+    transaction?.date && isDateInFinancialYear(transaction.date, financialYear)
   );
-  const income = fyTransactions.filter((t) => String(t.type).toLowerCase() === "income").reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  const expenses = fyTransactions.filter((t) => String(t.type).toLowerCase() === "expense").reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+  const income = fyTransactions
+    .filter((t) => String(t.type).toLowerCase() === "income")
+    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+  const expenses = fyTransactions
+    .filter((t) => String(t.type).toLowerCase() === "expense")
+    .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
   const balance = income - expenses;
   const savingsRate = income > 0 ? (balance / income) * 100 : 0;
 
-  const categories = Object.entries(
-    fyTransactions.filter((t) => String(t.type).toLowerCase() === "expense").reduce((map, transaction) => {
-      const category = transaction.category || "Other";
-      map[category] = (map[category] || 0) + Number(transaction.amount || 0);
-      return map;
-    }, {})
-  ).map(([category, amount]) => ({ category, amount })).sort((a, b) => b.amount - a.amount);
-
   const monthlyData = financialMonthNames.map((month, index) => {
-    let monthIncome = 0; let monthExpenses = 0;
-    fyTransactions.forEach((transaction) => {
-      if (getFinancialMonthIndex(transaction.date, financialYear) !== index) return;
-      const amount = Number(transaction.amount || 0);
-      if (String(transaction.type).toLowerCase() === "income") monthIncome += amount;
-      else if (String(transaction.type).toLowerCase() === "expense") monthExpenses += amount;
-    });
-    return { month: month.slice(0, 3), income: monthIncome, expenses: monthExpenses };
+    const rows = fyTransactions.filter((transaction) =>
+      getFinancialMonthIndex(transaction.date, financialYear) === index
+    );
+    const monthIncome = rows.filter((t) => String(t.type).toLowerCase() === "income")
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const monthExpenses = rows.filter((t) => String(t.type).toLowerCase() === "expense")
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    return { month, income: monthIncome, expenses: monthExpenses, savings: monthIncome - monthExpenses, count: rows.length };
   });
 
+  const categories = Object.entries(
+    fyTransactions.filter((t) => String(t.type).toLowerCase() === "expense").reduce((map, t) => {
+      const category = t.category || "Other";
+      map[category] = (map[category] || 0) + Number(t.amount || 0);
+      return map;
+    }, {})
+  ).map(([category, amount]) => ({ category, amount }))
+    .sort((a, b) => b.amount - a.amount);
+
+  const budgetRows = budgets
+    .filter((budget) => isDateInFinancialYear(`${budget.year}-${String(budget.month).padStart(2, "0")}-01`, financialYear))
+    .map((budget) => {
+      const spent = fyTransactions
+        .filter((t) =>
+          String(t.type).toLowerCase() === "expense" &&
+          String(t.category).toLowerCase() === String(budget.category).toLowerCase() &&
+          new Date(t.date).getMonth() + 1 === Number(budget.month) &&
+          new Date(t.date).getFullYear() === Number(budget.year)
+        )
+        .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const limit = Number(budget.amount || 0);
+      return { ...budget, spent, remaining: limit - spent, usage: limit > 0 ? (spent / limit) * 100 : 0 };
+    });
+
   return (
-    <div className="page">
-      <div className="page-heading">
-        <div><p className="eyebrow">FINANCIAL ANALYSIS</p><h2>Reports</h2><p className="muted">Understand where your money is coming from and where it goes.</p></div>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 5 }}>
-          <span style={{ color: "#8a92a1", fontSize: 9, fontWeight: 800, letterSpacing: "0.7px", textTransform: "uppercase" }}>Financial Year</span>
-          <select value={financialYear} onChange={(e) => setFinancialYear(Number(e.target.value))} style={{ height: 38, minWidth: 125, padding: "0 10px", border: "1px solid #e0e4ea", borderRadius: 9, background: "#fff", color: "#343a4a", fontSize: 10, fontWeight: 700, outline: "none" }}>
-            {safeFinancialYears.map((year) => <option key={year} value={year}>{getFinancialYearLabel(year)}</option>)}
+    <div className="page reports-page">
+      <div className="reports-header">
+        <div>
+          <p className="eyebrow">DETAILED ANALYSIS</p>
+          <h2>Reports</h2>
+          <p className="muted">A financial statement for understanding trends, categories and budget performance.</p>
+        </div>
+        <div className="fy-selector">
+          <span>Financial Year</span>
+          <select value={financialYear} onChange={(e) => setFinancialYear(Number(e.target.value))}>
+            {financialYears.map((year) => <option key={year} value={year}>{getFinancialYearLabel(year)}</option>)}
           </select>
         </div>
       </div>
 
-      <div className="report-summary-grid">
-        <ReportMetric label="Income" value={money(income)} change="Selected financial year" tone="green" />
-        <ReportMetric label="Expenses" value={money(expenses)} change="Selected financial year" tone="red" />
-        <ReportMetric label="Balance" value={money(balance)} change="Income minus expenses" tone="purple" />
-        <ReportMetric label="Savings" value={money(balance)} change={`${Math.max(savingsRate, 0).toFixed(0)}% savings rate`} tone="blue" />
+      <section className="report-statement-summary">
+        <div className="report-statement-title">
+          <div><span className="section-kicker">Annual statement</span><h3>{getFinancialYearLabel(financialYear)}</h3></div>
+          <span className="report-summary-note">Based on recorded transactions</span>
+        </div>
+        <div className="report-statement-grid">
+          <div><span>Income</span><strong className="income-text">{money(income)}</strong></div>
+          <div><span>Expenses</span><strong className="expense-text">{money(expenses)}</strong></div>
+          <div><span>Net savings</span><strong>{money(balance)}</strong></div>
+          <div><span>Savings rate</span><strong>{Math.max(savingsRate, 0).toFixed(1)}%</strong></div>
+        </div>
+      </section>
+
+      <div className="reports-insight-strip">
+        <div><span>Transactions</span><strong>{fyTransactions.length}</strong><small>recorded this year</small></div>
+        <div><span>Top category</span><strong>{categories[0]?.category || "—"}</strong><small>{categories[0] ? money(categories[0].amount) : "No expenses"}</small></div>
+        <div><span>Average monthly expense</span><strong>{money(expenses / 12)}</strong><small>April–March average</small></div>
+        <div><span>Highest expense month</span><strong>{monthlyData.reduce((best, row) => row.expenses > best.expenses ? row : best, monthlyData[0]).month}</strong><small>{money(monthlyData.reduce((best, row) => row.expenses > best.expenses ? row : best, monthlyData[0]).expenses)}</small></div>
       </div>
 
-      <div className="dashboard-grid">
-        <section className="card"><CardHeader title="Expense distribution" subtitle={`${getFinancialYearLabel(financialYear)} · Spending by category`} /><div className="report-bars">
+      <section className="card report-section-card">
+        <div className="report-section-title">
+          <div><span className="section-kicker">Cash flow</span><h3>Monthly financial statement</h3><p>Income, expenses and savings across the financial year.</p></div>
+        </div>
+        <div className="report-table-wrap">
+          <table className="report-table">
+            <thead><tr><th>Month</th><th>Income</th><th>Expenses</th><th>Net savings</th><th>Transactions</th></tr></thead>
+            <tbody>
+              {monthlyData.map((row) => (
+                <tr key={row.month}>
+                  <td><strong>{row.month}</strong></td>
+                  <td className="income-text">{money(row.income)}</td>
+                  <td className="expense-text">{money(row.expenses)}</td>
+                  <td>{money(row.savings)}</td>
+                  <td>{row.count}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div className="reports-deep-dive-heading">
+        <div><span className="section-kicker">Spending intelligence</span><h3>Category analysis</h3></div>
+        <span>{categories.length} expense categories</span>
+      </div>
+
+      <section className="card report-section-card">
+        <div className="report-category-list">
           {categories.length === 0 ? <EmptyState text="No expense data for this financial year." /> : categories.map((item) => {
-            const max = Math.max(...categories.map((x) => Number(x.amount || 0)), 1);
-            return <div className="report-bar" key={item.category}><div><span>{item.category}</span><strong>{money(item.amount)}</strong></div><div className="bar-track"><div className="bar-fill" style={{ width: `${Math.max((Number(item.amount || 0) / max) * 100, 3)}%` }} /></div></div>;
+            const share = expenses > 0 ? (item.amount / expenses) * 100 : 0;
+            return (
+              <div className="report-category-analysis" key={item.category}>
+                <div className="report-category-head"><strong>{item.category}</strong><span>{money(item.amount)} · {share.toFixed(1)}%</span></div>
+                <div className="report-rate"><div className="report-rate-track"><div className="report-rate-fill" style={{ width: `${Math.min(share, 100)}%` }} /></div><span>{share.toFixed(0)}%</span></div>
+              </div>
+            );
           })}
-        </div></section>
+        </div>
+      </section>
 
-        <section className="card"><CardHeader title="Transaction mix" subtitle={`${getFinancialYearLabel(financialYear)} · Recorded activity`} /><div className="mix-card"><div className="mix-number">{fyTransactions.length}</div><span>Total transactions</span><div className="mix-row"><span>Income transactions</span><strong>{fyTransactions.filter((t) => String(t.type).toLowerCase() === "income").length}</strong></div><div className="mix-row"><span>Expense transactions</span><strong>{fyTransactions.filter((t) => String(t.type).toLowerCase() === "expense").length}</strong></div></div></section>
+      <div className="reports-deep-dive-heading">
+        <div><span className="section-kicker">Budget control</span><h3>Budget vs actual</h3></div>
+        <span>Only budgets in the selected financial year</span>
       </div>
 
-      <section className="card dashboard-chart-card"><CardHeader title="Income vs Expenses" subtitle={`${getFinancialYearLabel(financialYear)} · April to March`} /><div className="recharts-container"><ResponsiveContainer width="100%" height={320}><BarChart data={monthlyData}><CartesianGrid strokeDasharray="4 4" vertical={false} stroke="#e9ebf0" /><XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#747d8c", fontSize: 11 }} /><YAxis axisLine={false} tickLine={false} tick={{ fill: "#747d8c", fontSize: 11 }} /><Tooltip /><Bar dataKey="income" name="Income" fill="#20a36a" radius={[6, 6, 0, 0]} barSize={22} /><Bar dataKey="expenses" name="Expenses" fill="#e15b60" radius={[6, 6, 0, 0]} barSize={22} /></BarChart></ResponsiveContainer></div></section>
+      <section className="card report-section-card">
+        <div className="report-table-wrap">
+          {budgetRows.length === 0 ? <EmptyState text="No budgets for this financial year." /> : (
+            <table className="report-table">
+              <thead><tr><th>Month</th><th>Category</th><th>Budget</th><th>Spent</th><th>Remaining</th><th>Usage</th></tr></thead>
+              <tbody>
+                {budgetRows.map((row) => (
+                  <tr key={row.id}>
+                    <td>{new Date(row.year, Number(row.month) - 1).toLocaleString("en-IN", { month: "short" })}</td>
+                    <td><strong>{row.category}</strong></td>
+                    <td>{money(row.amount)}</td>
+                    <td className="expense-text">{money(row.spent)}</td>
+                    <td className={row.remaining < 0 ? "expense-text" : "income-text"}>{money(row.remaining)}</td>
+                    <td><div className="report-rate"><div className="report-rate-track"><div className="report-rate-fill" style={{ width: `${Math.min(Math.max(row.usage, 0), 100)}%` }} /></div><span>{row.usage.toFixed(0)}%</span></div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

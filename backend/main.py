@@ -47,7 +47,8 @@ from backend.recurring import (
     create_recurring,
     update_recurring,
     delete_recurring,
-    generate_recurring_transaction
+    generate_recurring_transaction,
+    process_due_recurring_transactions
 )
 
 from backend.csv_import import import_csv
@@ -112,6 +113,8 @@ def transactions(
     sort_by: str = "date",
     order: str = "desc"
 ):
+
+    process_due_recurring_transactions()
 
     return get_all_transactions(
         search=search,
@@ -220,6 +223,8 @@ def remove_transaction(
 @app.get("/reports/expenses")
 def expenses_report():
 
+    process_due_recurring_transactions()
+
     return {
         "total_expenses": get_total_expenses()
     }
@@ -227,6 +232,8 @@ def expenses_report():
 
 @app.get("/reports/income")
 def income_report():
+
+    process_due_recurring_transactions()
 
     return {
         "total_income": get_total_income()
@@ -236,17 +243,23 @@ def income_report():
 @app.get("/reports/balance")
 def balance_report():
 
+    process_due_recurring_transactions()
+
     return get_balance()
 
 
 @app.get("/reports/categories")
 def category_report():
 
+    process_due_recurring_transactions()
+
     return get_spending_by_category()
 
 
 @app.get("/reports/monthly")
 def monthly_reports():
+
+    process_due_recurring_transactions()
 
     return get_all_monthly_reports()
 
@@ -256,6 +269,8 @@ def monthly_report(
     year: int,
     month: int
 ):
+
+    process_due_recurring_transactions()
 
     if month < 1 or month > 12:
 
@@ -279,6 +294,8 @@ def budgets(
     month: Optional[int] = None,
     year: Optional[int] = None
 ):
+
+    process_due_recurring_transactions()
 
     return get_all_budgets(
         month,
@@ -356,6 +373,7 @@ def remove_budget(
 @app.get("/recurring")
 def recurring_transactions():
 
+    process_due_recurring_transactions()
     return get_all_recurring()
 
 
@@ -385,9 +403,11 @@ def add_recurring(
 
     try:
 
-        return create_recurring(
+        created = create_recurring(
             recurring.model_dump()
         )
+        process_due_recurring_transactions()
+        return created
 
     except ValueError as error:
 
@@ -515,6 +535,8 @@ def dashboard(
     year: Optional[int] = None,
     month: Optional[int] = None
 ):
+
+    process_due_recurring_transactions()
 
     if month is not None:
 
