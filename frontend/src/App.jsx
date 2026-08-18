@@ -16,7 +16,7 @@ import {
 } from "recharts";
 import "./App.css";
 
-const API = "http://127.0.0.1:8000";
+const API = "https://personal-finance-manager-eb6i.onrender.com";
 
 const expenseCategories = [
   "Food",
