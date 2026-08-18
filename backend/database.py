@@ -34,7 +34,7 @@ def initialize_database():
             description TEXT NOT NULL,
             type TEXT NOT NULL CHECK(type IN ('income', 'expense')),
             frequency TEXT NOT NULL CHECK(
-                frequency IN ('weekly', 'monthly', 'yearly')
+            frequency IN ('daily', 'weekly', 'monthly', 'yearly')
             ),
             next_date TEXT NOT NULL
         )
